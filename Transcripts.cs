@@ -6,7 +6,8 @@ namespace ClaudeSessions;
 
 /// <summary>
 /// Reads Claude Code session logs (~/.claude/projects/*/*.jsonl) to tell why an idle session is idle.
-/// A log is matched to a terminal tab by the "ai-title" entry, which is the same text Claude puts in the tab title.
+/// A log is matched to a terminal tab by the title Claude puts in it: the name given with /rename ("custom-title"),
+/// otherwise the generated "ai-title".
 /// </summary>
 internal sealed class Transcripts
 {
@@ -18,7 +19,12 @@ internal sealed class Transcripts
     private static readonly string Root = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".claude", "projects");
 
-    private sealed record Entry(long Length, DateTime Modified, string? Title, bool AwaitingDecision, string? Cwd);
+    private sealed record Entry(long Length, DateTime Modified, string? CustomTitle, string? AiTitle,
+        bool AwaitingDecision, string? Cwd)
+    {
+        // A renamed session keeps showing its new name even though Claude goes on writing ai-title entries.
+        public string? Title => CustomTitle ?? AiTitle;
+    }
 
     private readonly Dictionary<string, Entry> _entries = new();
     private readonly object _gate = new();
@@ -102,7 +108,8 @@ internal sealed class Transcripts
     public static string CheckFile(string path)
     {
         var lines = ReadTailLines(path);
-        return $"lines={lines.Length} title={FindTitle(lines)} awaiting={HasUnansweredToolCall(lines)}";
+        return $"lines={lines.Length} customTitle={FindTitle(lines, "custom-title", "customTitle")} "
+            + $"aiTitle={FindTitle(lines, "ai-title", "aiTitle")} awaiting={HasUnansweredToolCall(lines)}";
     }
 
     private string? FindByTitle(string title)
@@ -149,14 +156,16 @@ internal sealed class Transcripts
         {
             var lines = ReadTailLines(info.FullName);
             var entry = new Entry(info.Length, info.LastWriteTime,
-                FindTitle(lines) ?? cached?.Title, HasUnansweredToolCall(lines), FindCwd(lines) ?? cached?.Cwd);
+                FindTitle(lines, "custom-title", "customTitle") ?? cached?.CustomTitle,
+                FindTitle(lines, "ai-title", "aiTitle") ?? cached?.AiTitle,
+                HasUnansweredToolCall(lines), FindCwd(lines) ?? cached?.Cwd);
             _entries[info.FullName] = entry;
             return entry;
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
             // The log is being rewritten. Nothing is cached, so the next pass reads it again.
-            return cached ?? new Entry(0, DateTime.MinValue, null, false, null);
+            return cached ?? new Entry(0, DateTime.MinValue, null, null, false, null);
         }
     }
 
@@ -173,15 +182,16 @@ internal sealed class Transcripts
         return start > 0 && lines.Length > 0 ? lines[1..] : lines;
     }
 
-    private static string? FindTitle(string[] lines)
+    private static string? FindTitle(string[] lines, string type, string property)
     {
+        string prefix = $"{{\"type\":\"{type}\"";
         for (int i = lines.Length - 1; i >= 0; i--)
         {
-            if (!lines[i].StartsWith("{\"type\":\"ai-title\"", StringComparison.Ordinal)) continue;
+            if (!lines[i].StartsWith(prefix, StringComparison.Ordinal)) continue;
             try
             {
                 using var doc = JsonDocument.Parse(lines[i]);
-                if (doc.RootElement.TryGetProperty("aiTitle", out var title)) return title.GetString();
+                if (doc.RootElement.TryGetProperty(property, out var title)) return title.GetString();
             }
             catch (JsonException)
             {
